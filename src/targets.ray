@@ -1,0 +1,53 @@
+//! From the suite's targets to `llm` configurations: the real endpoint, or a cassette server in
+//! front of it when the run records or replays.
+import llm/llm;
+import llm/config;
+import suite;
+import cassette;
+import runner;
+from suite import Suite, Target;
+
+pub struct Endpoints {
+    models: Map<string, llm.Config>,
+    judge: llm.Config,
+}
+
+/// `mode` is "" (live), `cassette.RECORD` or `cassette.REPLAY`; `dir` holds the cassette.
+/// Replaying needs no key: nothing leaves the machine.
+fn endpoint(t: Target, mode: string, dir: string) -> Result<llm.Config, string> {
+    let key = if (t.key_env == "" || mode == cassette.REPLAY) {
+        ""
+    } else {
+        match (env(t.key_env)) {
+            Option.Some(k) => k,
+            Option.None => return Result.Err("target '${t.id}': ${t.key_env} is not set"),
+        }
+    };
+    if (mode == "") {
+        return Result.Ok(runner.config_for(t, t.base_url, key));
+    }
+    let real = runner.config_for(t, t.base_url, key);
+    let port = cassette.start(mode, dir, t.id, config.chat_url(real))?;
+    let local = if (t.dialect == config.ANTHROPIC) {
+        "http://127.0.0.1:${port}"
+    } else {
+        "http://127.0.0.1:${port}/v1"
+    };
+    Result.Ok(runner.config_for(t, local, key))
+}
+
+pub fn prepare(s: Suite, mode: string, dir: string) -> Result<Endpoints, string> {
+    let models: Map<string, llm.Config> = Map.new();
+    for m in s.models {
+        models.insert(m, endpoint(s.targets.get(m).unwrap(), mode, dir)?);
+    }
+    let judge = if (s.judge == "") {
+        // Never used: no case has a rubric without a judge.
+        models.get(s.models[0]).unwrap()
+    } else if (models.contains_key(s.judge)) {
+        models.get(s.judge).unwrap()
+    } else {
+        endpoint(s.targets.get(s.judge).unwrap(), mode, dir)?
+    };
+    Result.Ok(Endpoints { models: models, judge: judge })
+}

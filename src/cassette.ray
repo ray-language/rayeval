@@ -1,0 +1,107 @@
+//! Record once, replay forever. A cassette server sits between `llm` and a target: in RECORD mode
+//! it forwards each request to the target's real endpoint and keeps the answer; in REPLAY mode it
+//! answers from what was kept and never touches the network. Each answer is a file named after
+//! the request (SHA-256 of the target and the request's canonical JSON), so a replayed suite is
+//! deterministic and free, and a request the suite never made before is an error, not a call.
+//!
+//! One answer per distinct request: the attempts of a `repeat` send the same request, so a
+//! replay gives them the same answer (repeat measures a live model, not a cassette).
+//! Credentials pass through to the target in RECORD mode and are never written down.
+import std/fs;
+import std/json;
+import std/crypto;
+import std/hex;
+import std/net;
+import net/http;
+import net/webserver;
+from net/webserver import Request, Response;
+
+pub const RECORD: string = "record";
+
+pub const REPLAY: string = "replay";
+
+/// The file that holds the answer to `body` for `target`.
+pub fn file_for(dir: string, target: string, body: string) -> string {
+    let canonical = match (json.parse(body)) {
+        Result.Ok(j) => json.stringify(j),
+        Result.Err(_) => body,
+    };
+    let key = hex.hex_encode(crypto.sha256("${target}\n${canonical}".to_bytes()));
+    "${dir}/${target}/${key}.json"
+}
+
+fn json_response(status: int, body: string) -> Response {
+    var r = webserver.text(status, body);
+    r.headers.insert("Content-Type", "application/json");
+    r
+}
+
+fn not_kept(path: string) -> Response {
+    json_response(
+        404,
+        json.obj()
+            .field("type", "error")
+            .field("error", json.obj()
+            .field("type", "not_found_error")
+            .field("message", "not in the cassette (${path}); record it with --record"))
+            .render()
+    )
+}
+
+// The request's headers minus what belongs to this hop.
+fn forwarded(req: Request) -> Map<string, string> {
+    let skip = ["host", "content-length", "connection", "accept-encoding", "transfer-encoding"];
+    let h: Map<string, string> = Map.new();
+    for (k, v) in req.headers {
+        if (!skip.contains(k.to_lower())) {
+            h.insert(k, v);
+        }
+    }
+    h
+}
+
+fn handle(req: Request, mode: string, dir: string, target: string, chat_url: string) -> Response {
+    let body = from_utf8(req.body).unwrap_or("");
+    let path = file_for(dir, target, body);
+    if (mode == REPLAY) {
+        let kept = match (fs.read_file(path)) {
+            Result.Ok(t) => t,
+            Result.Err(_) => return not_kept(path),
+        };
+        return match (json.parse(kept)) {
+            Result.Ok(j) => json_response(
+                json.get_int(j, "status").unwrap_or(200),
+                json.get_string(j, "body").unwrap_or("")
+            ),
+            Result.Err(e) => json_response(500, `{"error":{"message":"broken cassette file: ${e}"}}`),
+        };
+    }
+    let res = match (http.request_bytes("POST", chat_url, req.body, forwarded(req), 600000)) {
+        Result.Ok(r) => r,
+        Result.Err(e) => return json_response(502, json.obj().field("error", json.obj().field("message", e)).render()),
+    };
+    let text = from_utf8(res.body).unwrap_or("");
+    // Only answers worth replaying: a 429 or a 5xx would freeze a bad moment of the provider.
+    if (res.status < 429) {
+        let _dir = fs.mkdir("${dir}/${target}");
+        let kept = json.obj().field("status", res.status).field("body", text).render();
+        match (fs.write_file(path, kept)) {
+            Result.Ok(_) => { },
+            Result.Err(e) => eprint("rayeval: could not keep ${path}: ${e}"),
+        }
+    }
+    json_response(res.status, text)
+}
+
+/// Starts a cassette server for one target on 127.0.0.1 and an ephemeral port; returns the port.
+/// Every POST it gets is a chat request for `chat_url` (the target's real endpoint).
+pub fn start(mode: string, dir: string, target: string, chat_url: string) -> Result<int, string> {
+    let listener = net.tcp_listen("127.0.0.1", 0)?;
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = webserver.serve_on(listener, fn(req: Request) -> Response {
+            handle(req, mode, dir, target, chat_url)
+        });
+    });
+    Result.Ok(port)
+}

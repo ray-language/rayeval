@@ -1,0 +1,9 @@
+[
+  {"match": "RUBRIC", "say": "{\"score\": 4, \"reason\": \"clear and correct\"}"},
+  {"match": "Greet me in Spanish", "say": "¡Hola! ¿Qué tal?"},
+  {"match": "19 + 23", "call": {"name": "add", "arguments": {"a": 19, "b": 23}}},
+  {"match": "42", "on": "tool", "say": "19 + 23 is 42."},
+  {"match": "as JSON", "say": "Here it is:\n```json\n{\"city\": \"Santiago\", \"country\": \"Chile\"}\n```"},
+  {"match": "Explain recursion", "say": "Recursion is when a function calls itself on a smaller part of the problem until it reaches a base case."},
+  {"match": "boom", "status": 500}
+]

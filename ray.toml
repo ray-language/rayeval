@@ -1,0 +1,9 @@
+[package]
+name = "rayeval"
+version = "0.1.0"
+raylang = "1.27.134"
+
+[dependencies]
+llm = "^0.2.2"
+agent = "^0.2.2"
+net = "^0.18.3"

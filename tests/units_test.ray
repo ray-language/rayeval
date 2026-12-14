@@ -1,0 +1,200 @@
+import suite;
+import checks;
+import judge;
+import report;
+import cassette;
+import runner;
+
+fn base(extra: string) -> string {
+    `[suite]
+name = "t"
+judge = "j"
+
+[targets.m]
+preset = "ollama"
+model = "llama3.2"
+
+[targets."gpt-5.1"]
+dialect = "openai"
+base_url = "http://127.0.0.1:1/v1"
+
+[targets.j]
+preset = "anthropic"
+key_env = ""
+
+[tools.add]
+schema = '{"type":"object"}'
+returns = "42"
+
+[cases.one]
+prompt = "hi"
+contains = "hola"
+
+[cases.two]
+prompt = "add"
+tools = ["add"]
+calls = ["add"]
+rubric = "fine"
+repeat = 3
+${extra}`
+}
+
+@test
+fn reads_a_suite() {
+    let s = suite.parse(base("")).unwrap();
+    assert_eq(s.name, "t");
+    // Every target but the judge, in order.
+    assert_eq(s.models, ["m", "gpt-5.1"]);
+    assert_eq(s.targets.get("m").unwrap().base_url, "http://127.0.0.1:11434/v1");
+    assert_eq(s.targets.get("gpt-5.1").unwrap().model, "gpt-5.1");
+    assert_eq(s.targets.get("j").unwrap().key_env, "");
+    assert_eq(s.cases[0].contains, ["hola"]);
+    assert_eq(s.cases[1].min_score, 4);
+    assert_eq(s.cases[1].repeat, 3);
+    assert_eq(s.tools.get("add").unwrap().risk, "read");
+}
+
+@test
+fn rejects_bad_suites() {
+    assert(suite.parse(base(`
+[cases.three]
+prompt = "x"
+tools = ["nope"]
+`)).err().unwrap().contains("unknown tool 'nope'"));
+    assert(suite.parse(base(`
+[cases.three]
+prompt = "x"
+calls = ["add"]
+`)).err().unwrap().contains("offers no tools"));
+    assert(suite.parse(base(`
+[cases.three]
+prompt = ""
+`)).err().unwrap().contains("needs a prompt"));
+    let no_judge = base("").replace(`judge = "j"`, "");
+    assert(suite.parse(no_judge).err().unwrap().contains("has no judge"));
+}
+
+fn case_with(contains: [string], matches: [string], json_too: bool, calls: [string]) -> suite.Case {
+    suite.Case {
+        id: "c",
+        prompt: "p",
+        system: "",
+        contains: contains,
+        not_contains: ["hello"],
+        matches: matches,
+        json: json_too,
+        tools: calls,
+        calls: calls,
+        rubric: "",
+        min_score: 0,
+        max_output_tokens: 10,
+        repeat: 1
+    }
+}
+
+@test
+fn checks_an_answer() {
+    let c = case_with(["HOLA"], ["^¡Hola"], false, []);
+    assert_eq(
+        checks.failures(c, checks.Answer { text: "¡Hola amigo!", calls: [], output_tokens: 3 }),
+        []
+    );
+    let bad = checks.failures(
+        c,
+        checks.Answer { text: "hello there", calls: [], output_tokens: 30 }
+    );
+    assert_eq(
+        bad,
+        [
+            "does not contain \"HOLA\"",
+            "contains \"hello\"",
+            "does not match /^¡Hola/",
+            "30 output tokens, more than 10"
+        ]
+    );
+}
+
+@test
+fn finds_json_in_a_fenced_block() {
+    let c = case_with([], [], true, []);
+    let fenced = "Sure:\n```json\n{\"a\": [1, 2]}\n```\nDone.";
+    assert_eq(checks.failures(c, checks.Answer { text: fenced, calls: [], output_tokens: 1 }), []);
+    assert_eq(
+        checks.failures(c, checks.Answer { text: "{not json", calls: [], output_tokens: 1 }),
+        ["is not JSON"]
+    );
+}
+
+@test
+fn expected_calls_go_in_order() {
+    let c = case_with([], [], false, ["read", "write"]);
+    assert_eq(
+        checks.failures(
+            c,
+            checks.Answer { text: "", calls: ["read", "list", "write"], output_tokens: 1 }
+        ),
+        []
+    );
+    assert_eq(
+        checks.failures(c, checks.Answer { text: "", calls: ["write", "read"], output_tokens: 1 }),
+        ["called [write, read], expected [read, write] in that order"]
+    );
+}
+
+@test
+fn reads_the_judges_verdict() {
+    let v = judge.parse("```json\n{\"score\": 4.0, \"reason\": \"ok\"}\n```").unwrap();
+    assert_eq(v.score, 4);
+    assert_eq(v.reason, "ok");
+    assert(judge.parse("{\"score\": 9}").err().unwrap().contains("outside"));
+    assert(judge.parse("great answer").err().unwrap().contains("did not answer JSON"));
+}
+
+fn attempt(case_id: string, model: string, passed: bool) -> runner.Attempt {
+    runner.Attempt {
+        model: model,
+        case_id: case_id,
+        attempt: 1,
+        passed: passed,
+        failures: if (passed) { [] } else { ["nope"] },
+        text: "",
+        calls: [],
+        input_tokens: 1,
+        output_tokens: 2,
+        latency_ms: 3,
+        score: 0,
+        reason: "",
+        error: ""
+    }
+}
+
+@test
+fn compares_with_a_baseline() {
+    let s = suite.parse(base("")).unwrap();
+    let before = report.results_json(
+        s,
+        [attempt("one", "m", true), attempt("two", "m", false), attempt("one", "gpt-5.1", true)]
+    );
+    let now = report.rows(
+        s,
+        [
+            attempt("one", "m", false),
+            attempt("two", "m", true),
+            attempt("one", "gpt-5.1", true),
+            attempt("two", "gpt-5.1", true)
+        ]
+    );
+    let d = report.compare(report.outcomes(before).unwrap(), now);
+    assert_eq(d.regressions, ["one on m"]);
+    assert_eq(d.fixed, ["two on m"]);
+    assert_eq(d.new, ["two on gpt-5.1"]);
+}
+
+@test
+fn a_cassette_file_ignores_key_order() {
+    let a = cassette.file_for("d", "m", `{"model":"x","messages":[]}`);
+    let b = cassette.file_for("d", "m", `{"messages":[],"model":"x"}`);
+    assert_eq(a, b);
+    assert(a.starts_with("d/m/"));
+    assert(cassette.file_for("d", "other", `{"model":"x","messages":[]}`) != a);
+}

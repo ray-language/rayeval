@@ -1,0 +1,49 @@
+# A suite that runs against the fake model: `make demo` starts it and runs this.
+# Against a real model, add a target (a preset, or raymodelgate) and pass --models.
+
+[suite]
+name = "rayeval demo"
+system = "Answer briefly."
+judge = "fake"
+models = ["fake"]          # --models gateway to run the same cases on a real model
+jobs = 4
+
+[targets.fake]
+dialect = "openai"
+base_url = "http://127.0.0.1:47811/v1"
+model = "fake-1"
+
+[targets.gateway]
+# Through raymodelgate: the gateway holds the provider key, rayeval only its token.
+dialect = "anthropic"
+base_url = "http://127.0.0.1:4100"
+model = "claude-opus-5-5"
+key_env = "RAYMODELGATE_TOKEN"
+
+[tools.add]
+description = "Adds two integers"
+schema = '{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}'
+returns = "42"
+
+[cases.greeting]
+prompt = "Greet me in Spanish."
+contains = ["hola"]
+not_contains = ["hello"]
+matches = ["^¡?Hola"]
+
+[cases.arithmetic]
+prompt = "What is 19 + 23? Use the tool."
+tools = ["add"]
+calls = ["add"]
+contains = ["42"]
+
+[cases.structured]
+prompt = "Give me the capital of Chile as JSON with keys city and country."
+json = true
+contains = ["Santiago"]
+
+[cases.explains]
+prompt = "Explain recursion in one sentence."
+rubric = "One sentence, correct, mentions a base case."
+min_score = 4
+max_output_tokens = 60

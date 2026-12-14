@@ -1,0 +1,160 @@
+//! A model with rules instead of weights, in the OpenAI dialect: the tests' backend, and a way to
+//! dry-run a suite (`rayeval fake rules.json`). A rule answers the first request whose LAST
+//! message contains its `match` — a user prompt, or a tool result with `"on": "tool"` — so the
+//! answers do not depend on the order in which the workers ask:
+//!
+//!   [{"match": "hello", "say": "¡Hola!"},
+//!    {"match": "19 + 23", "call": {"name": "add", "arguments": {"a": 19, "b": 23}}},
+//!    {"match": "42", "on": "tool", "say": "It is 42."},
+//!    {"match": "RUBRIC", "say": "{\"score\": 5, \"reason\": \"fine\"}"},
+//!    {"match": "boom", "status": 500}]
+//!
+//! Usage: 12 prompt tokens and one completion token per word.
+import std/json;
+import std/net;
+import net/webserver;
+from std/json import Json;
+from net/webserver import Request, Response;
+
+pub struct Rule {
+    match_text: string,
+    on: string,
+    say: string,
+    call_name: string,
+    call_arguments: string,
+    status: int,
+}
+
+/// Reads the rules (a JSON array).
+pub fn parse_rules(text: string) -> Result<[Rule], string> {
+    let j = json.parse(text)?;
+    let items = match (json.as_array(j)) {
+        Option.Some(xs) => xs,
+        Option.None => return Result.Err("the rules must be a JSON array"),
+    };
+    var out: [Rule] = [];
+    for it in items {
+        let call = json.member(it, "call");
+        out.push(Rule {
+            match_text: json.get_string(it, "match").unwrap_or(""),
+            on: json.get_string(it, "on").unwrap_or("user"),
+            say: json.get_string(it, "say").unwrap_or(""),
+            call_name: match (call) {
+                Option.Some(c) => json.get_string(c, "name").unwrap_or(""),
+                Option.None => "",
+            },
+            call_arguments: match (call) {
+                Option.Some(c) => match (json.member(c, "arguments")) {
+                    Option.Some(a) => json.stringify(a),
+                    Option.None => "{}",
+                },
+                Option.None => "{}",
+            },
+            status: json.get_int(it, "status").unwrap_or(200)
+        });
+    }
+    Result.Ok(out)
+}
+
+fn content_of(m: Json) -> string {
+    match (json.get_string(m, "content")) {
+        Option.Some(s) => s,
+        Option.None => {
+            var parts = "";
+            for block in json.get_array(m, "content").unwrap_or([]) {
+                parts = parts + json.get_string(block, "text").unwrap_or("");
+            }
+            parts
+        },
+    }
+}
+
+fn words(s: string) -> int {
+    var n = 0;
+    for w in s.split(" ") {
+        if (w.trim() != "") {
+            n = n + 1;
+        }
+    }
+    n
+}
+
+fn json_response(status: int, body: string) -> Response {
+    var r = webserver.text(status, body);
+    r.headers.insert("Content-Type", "application/json");
+    r
+}
+
+/// The answer to one chat completion request.
+pub fn answer(rules: [Rule], body: string) -> Response {
+    let j = match (json.parse(body)) {
+        Result.Ok(j) => j,
+        Result.Err(e) => return json_response(400, `{"error":{"message":"bad json: ${e}"}}`),
+    };
+    let messages = json.get_array(j, "messages").unwrap_or([]);
+    if (messages.len() == 0) {
+        return json_response(400, `{"error":{"message":"no messages"}}`);
+    }
+    let last = messages[messages.len() - 1];
+    let role = json.get_string(last, "role").unwrap_or("user");
+    let text = content_of(last);
+    var chosen: Option<Rule> = Option.None;
+    for r in rules {
+        if (r.on == role && text.contains(r.match_text)) {
+            chosen = Option.Some(r);
+            break;
+        }
+    }
+    let rule = match (chosen) {
+        Option.Some(r) => r,
+        Option.None => Rule {
+            match_text: "",
+            on: role,
+            say: "(no rule for this request)",
+            call_name: "",
+            call_arguments: "{}",
+            status: 200
+        },
+    };
+    if (rule.status != 200) {
+        return json_response(
+            rule.status,
+            `{"error":{"message":"fake ${rule.status}","type":"server_error"}}`
+        );
+    }
+    let model = json.stringify(Json.JStr(json.get_string(j, "model").unwrap_or("fake")));
+    let usage = `{"prompt_tokens":12,"completion_tokens":${words(rule.say) + 1}}`;
+    if (rule.call_name != "") {
+        let args = json.stringify(Json.JStr(rule.call_arguments));
+        let name = json.stringify(Json.JStr(rule.call_name));
+        return json_response(
+            200,
+            `{"id":"fake","object":"chat.completion","model":${model},"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_${messages.len()}","type":"function","function":{"name":${name},"arguments":${args}}}]},"finish_reason":"tool_calls"}],"usage":${usage}}`
+        );
+    }
+    let say = json.stringify(Json.JStr(rule.say));
+    json_response(
+        200,
+        `{"id":"fake","object":"chat.completion","model":${model},"choices":[{"index":0,"message":{"role":"assistant","content":${say}},"finish_reason":"stop"}],"usage":${usage}}`
+    )
+}
+
+/// Serves the rules on `listener` (OpenAI dialect: any POST is a chat completion).
+pub fn serve(listener: int, rules: [Rule]) -> Result<int, string> {
+    webserver.serve_on(listener, fn(req: Request) -> Response {
+        if (req.method != "POST") {
+            return json_response(404, `{"error":{"message":"the fake model only answers POST"}}`);
+        }
+        answer(rules, from_utf8(req.body).unwrap_or(""))
+    })
+}
+
+/// Starts the fake model on 127.0.0.1 and an ephemeral port, in its own fiber; returns the port.
+pub fn start(rules: [Rule]) -> Result<int, string> {
+    let listener = net.tcp_listen("127.0.0.1", 0)?;
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = serve(listener, rules);
+    });
+    Result.Ok(port)
+}

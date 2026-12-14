@@ -1,0 +1,245 @@
+//! Runs a suite: every case × every model × every attempt, in `jobs` worker fibers. A case that
+//! offers tools runs as one turn of the `agent` package with the mocks of the suite (they only
+//! answer what the suite says, so the agent may run at AUTO); the others are one `llm.send`.
+import std/json;
+import std/time;
+import llm/llm;
+import agent/agent;
+import suite;
+import checks;
+import judge;
+from std/json import Json, ToJson;
+from agent/agent import Event;
+from suite import Suite, Case, Target;
+
+/// One attempt of one case on one model.
+@derive(ToJson)
+pub struct Attempt {
+    model: string,
+    case_id: string,
+    attempt: int,
+    passed: bool,
+    failures: [string],
+    text: string,
+    calls: [string],
+    input_tokens: int,
+    output_tokens: int,
+    latency_ms: int,
+    /// The judge's score, or 0 without a rubric.
+    score: int,
+    reason: string,
+    /// A failure talking to the model (then `passed` is false and `text` empty).
+    error: string,
+}
+
+/// How to reach a target: its `llm` configuration, already pointed at a cassette if there is one.
+pub fn config_for(t: Target, base_url: string, api_key: string) -> llm.Config {
+    var c = if (t.dialect == "anthropic") {
+        llm.for_anthropic(t.model, api_key)
+    } else {
+        llm.for_endpoint(base_url, t.model, api_key)
+    };
+    c.base_url = base_url;
+    // One attempt per request: a retry would hide a flaky provider from the report, and a
+    // cassette answers at once anyway.
+    c.max_attempts = 1;
+    c.temperature = 0.0;
+    c
+}
+
+struct Said {
+    text: string,
+    calls: [string],
+    input_tokens: int,
+    output_tokens: int,
+}
+
+fn ask(s: Suite, c: Case, base: llm.Config) -> Result<Said, string> {
+    var cfg = base;
+    cfg.system = if (c.system != "") { c.system } else { s.system };
+    cfg.max_tokens = s.max_tokens;
+    if (c.tools.len() == 0) {
+        let r = llm.send(cfg, [], [llm.user(c.prompt)])?;
+        return Result.Ok(
+            Said {
+                text: r.message.text,
+                calls: [],
+                input_tokens: r.usage.input_tokens,
+                output_tokens: r.usage.output_tokens
+            }
+        );
+    }
+    let a = agent.new(cfg);
+    a.autonomy = agent.AUTO;
+    a.max_steps = 8;
+    for name in c.tools {
+        let t = s.tools.get(name).unwrap();
+        let returns = t.returns;
+        agent.tool(
+            a,
+            t.name,
+            t.description,
+            t.schema,
+            t.risk,
+            fn(args: Json) -> Result<string, string> {
+                Result.Ok(returns)
+            }
+        );
+    }
+    var calls: [string] = [];
+    agent.on_event(a, fn(e: Event) {
+        match (e) {
+            Event.Calling(call, _) => calls.push(call.name),
+            _ => { },
+        }
+    });
+    let out = agent.run(a, c.prompt)?;
+    Result.Ok(
+        Said {
+            text: out.text,
+            calls: calls,
+            input_tokens: out.usage.input_tokens,
+            output_tokens: out.usage.output_tokens
+        }
+    )
+}
+
+/// Runs one attempt and checks it. `judge_cfg` is used only when the case has a rubric.
+pub fn attempt(
+    s: Suite,
+    c: Case,
+    model: string,
+    n: int,
+    cfg: llm.Config,
+    judge_cfg: llm.Config
+) -> Attempt {
+    let started = time.monotonic_millis();
+    var r = Attempt {
+        model: model,
+        case_id: c.id,
+        attempt: n,
+        passed: false,
+        failures: [],
+        text: "",
+        calls: [],
+        input_tokens: 0,
+        output_tokens: 0,
+        latency_ms: 0,
+        score: 0,
+        reason: "",
+        error: ""
+    };
+    let said = match (ask(s, c, cfg)) {
+        Result.Ok(x) => x,
+        Result.Err(e) => {
+            r.error = e;
+            r.latency_ms = time.monotonic_millis() - started;
+            return r;
+        },
+    };
+    r.latency_ms = time.monotonic_millis() - started;
+    r.text = said.text;
+    r.calls = said.calls;
+    r.input_tokens = said.input_tokens;
+    r.output_tokens = said.output_tokens;
+    var fails = checks.failures(
+        c,
+        checks.Answer { text: said.text, calls: said.calls, output_tokens: said.output_tokens }
+    );
+    if (c.rubric != "") {
+        var jc = judge_cfg;
+        jc.system = judge.SYSTEM;
+        jc.max_tokens = 300;
+        let asked = llm.send(jc, [], [llm.user(judge.prompt(c.prompt, said.text, c.rubric))]);
+        match (asked) {
+            Result.Ok(reply) => match (judge.parse(reply.message.text)) {
+                Result.Ok(v) => {
+                    r.score = v.score;
+                    r.reason = v.reason;
+                    if (v.score < c.min_score) {
+                        fails.push("judged ${v.score}/5, needs ${c.min_score}: ${v.reason}");
+                    }
+                },
+                Result.Err(e) => fails.push(e),
+            },
+            Result.Err(e) => fails.push("the judge failed: ${e}"),
+        }
+    }
+    r.failures = fails;
+    r.passed = fails.len() == 0;
+    r
+}
+
+struct Job {
+    case_index: int,
+    model: string,
+    n: int,
+}
+
+fn worker(
+    s: Suite,
+    configs: Map<string, llm.Config>,
+    judge_cfg: llm.Config,
+    jobs: Channel<Job>,
+    results: Channel<Attempt>
+) {
+    while (true) {
+        let j = match (recv(jobs)) {
+            Option.Some(j) => j,
+            Option.None => break,
+        };
+        let c = s.cases[j.case_index];
+        send(results, attempt(s, c, j.model, j.n, configs.get(j.model).unwrap(), judge_cfg));
+    }
+}
+
+/// Runs every attempt of the suite on `configs` (model id → configuration) and returns them in
+/// suite order: by case, then model, then attempt. `progress` is told after each one.
+pub fn run(
+    s: Suite,
+    configs: Map<string, llm.Config>,
+    judge_cfg: llm.Config,
+    progress: fn(Attempt) -> unit
+) -> [Attempt] {
+    var all: [Job] = [];
+    for i in 0..s.cases.len() {
+        for m in s.models {
+            for n in 1..(s.cases[i].repeat + 1) {
+                all.push(Job { case_index: i, model: m, n: n });
+            }
+        }
+    }
+    let jobs: Channel<Job> = Channel.bounded(all.len() + 1);
+    let results: Channel<Attempt> = Channel.bounded(all.len() + 1);
+    for j in all {
+        send(jobs, j);
+    }
+    close(jobs);
+    let workers = if (s.jobs < all.len()) { s.jobs } else { all.len() };
+    for _w in 0..workers {
+        spawn(fn() {
+            worker(s, configs, judge_cfg, jobs, results);
+        });
+    }
+    var got: [Attempt] = [];
+    while (got.len() < all.len()) {
+        match (recv(results)) {
+            Option.Some(a) => {
+                progress(a);
+                got.push(a);
+            },
+            Option.None => break,
+        }
+    }
+    // Back to suite order.
+    var ordered: [Attempt] = [];
+    for j in all {
+        for a in got {
+            if (a.case_id == s.cases[j.case_index].id && a.model == j.model && a.attempt == j.n) {
+                ordered.push(a);
+                break;
+            }
+        }
+    }
+    ordered
+}

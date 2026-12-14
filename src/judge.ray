@@ -1,0 +1,37 @@
+//! The model as a judge: it reads the task, the answer and the rubric and gives a score from 1 to
+//! 5 with a reason. The score is asked for as JSON in the text: `llm` has no structured output
+//! (finding #598), and a forced tool call would be written differently per dialect.
+import std/json;
+import std/math;
+import checks;
+
+pub const SYSTEM: string = "You grade answers. You get a TASK, an ANSWER and a RUBRIC. Judge the ANSWER only against the RUBRIC, not your own preferences. Reply with ONE JSON object and nothing else: {\"score\": <integer 1-5>, \"reason\": \"<one sentence>\"}. 5 = fully meets the rubric, 1 = does not meet it at all.";
+
+/// The judge's prompt for one answer.
+pub fn prompt(task: string, answer: string, rubric: string) -> string {
+    "TASK:\n${task}\n\nANSWER:\n${answer}\n\nRUBRIC:\n${rubric}"
+}
+
+pub struct Verdict {
+    score: int,
+    reason: string,
+}
+
+/// The verdict in the judge's reply, or why it could not be read.
+pub fn parse(reply: string) -> Result<Verdict, string> {
+    let j = match (checks.json_in(reply)) {
+        Option.Some(j) => j,
+        Option.None => return Result.Err("the judge did not answer JSON: ${reply}"),
+    };
+    let score = match (json.member(j, "score")) {
+        Option.Some(v) => match (json.as_float(v)) {
+            Option.Some(f) => math.round(f) as int,
+            Option.None => return Result.Err("the judge's score is not a number"),
+        },
+        Option.None => return Result.Err("the judge gave no score"),
+    };
+    if (score < 1 || score > 5) {
+        return Result.Err("the judge's score ${score} is outside 1–5");
+    }
+    Result.Ok(Verdict { score: score, reason: json.get_string(j, "reason").unwrap_or("") })
+}

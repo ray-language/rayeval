@@ -1,0 +1,112 @@
+// End to end against the rule-based fake model on an ephemeral port: plain answers, an agent turn
+// with a mock tool, the judge, failures, provider errors, and a cassette recorded live and then
+// replayed with the network out of the way.
+import std/fs;
+import suite;
+import runner;
+import report;
+import targets;
+import cassette;
+import fakemodel;
+from runner import Attempt;
+
+fn rules() -> [fakemodel.Rule] {
+    fakemodel.parse_rules(fs.read_file("examples/rules.json").unwrap()).unwrap()
+}
+
+fn suite_for(base_url: string) -> suite.Suite {
+    let text = fs.read_file("examples/demo.toml")
+        .unwrap()
+        .replace("http://127.0.0.1:47811/v1", base_url);
+    var s = suite.parse(text + `
+[cases.wrong]
+prompt = "Greet me in Spanish, please."
+contains = ["bonjour"]
+
+[cases.broken]
+prompt = "boom"
+`).unwrap();
+    s
+}
+
+fn quiet(a: Attempt) { }
+
+fn row(rs: [report.Row], case_id: string) -> report.Row {
+    for r in rs {
+        if (r.case_id == case_id) {
+            return r;
+        }
+    }
+    panic("no row for ${case_id}")
+}
+
+@test
+fn runs_the_demo_suite_against_the_fake_model() {
+    let port = fakemodel.start(rules()).unwrap();
+    let s = suite_for("http://127.0.0.1:${port}/v1");
+    let ends = targets.prepare(s, "", "").unwrap();
+    let attempts = runner.run(s, ends.models, ends.judge, quiet);
+    assert_eq(attempts.len(), 6);
+    let rs = report.rows(s, attempts);
+    assert(report.ok(row(rs, "greeting")));
+    let arithmetic = attempts[1];
+    assert_eq(arithmetic.case_id, "arithmetic");
+    assert_eq(arithmetic.calls, ["add"]);
+    assert_eq(arithmetic.text, "19 + 23 is 42.");
+    assert(report.ok(row(rs, "arithmetic")));
+    assert(report.ok(row(rs, "structured")));
+    let explains = attempts[3];
+    assert_eq(explains.score, 4);
+    assert(explains.passed);
+    let wrong = row(rs, "wrong");
+    assert(!report.ok(wrong));
+    assert_eq(wrong.why, "does not contain \"bonjour\"");
+    let broken = attempts[5];
+    assert(!broken.passed);
+    assert(broken.error.contains("500"));
+}
+
+@test
+fn a_recorded_suite_replays_without_the_network() {
+    let port = fakemodel.start(rules()).unwrap();
+    let dir = fs.make_temp_dir("rayeval-cassette").unwrap();
+    let live = suite_for("http://127.0.0.1:${port}/v1");
+    let rec = targets.prepare(live, cassette.RECORD, dir).unwrap();
+    let recorded = runner.run(live, rec.models, rec.judge, quiet);
+    // Port 9 (discard) is never asked: a replay that touched the network would fail.
+    let offline = suite_for("http://127.0.0.1:9/v1");
+    let rep = targets.prepare(offline, cassette.REPLAY, dir).unwrap();
+    let replayed = runner.run(offline, rep.models, rep.judge, quiet);
+    assert_eq(replayed.len(), recorded.len());
+    for i in 0..recorded.len() {
+        let a = recorded[i];
+        let b = replayed[i];
+        assert_eq_msg(b.case_id, a.case_id, "order");
+        if (a.case_id == "broken") {
+            // A 5xx is not kept: replaying it says so.
+            assert(b.error.contains("not in the cassette"));
+        } else {
+            assert_eq_msg(b.text, a.text, a.case_id);
+            assert_eq_msg(b.passed, a.passed, a.case_id);
+            assert_eq_msg(b.calls, a.calls, a.case_id);
+        }
+    }
+}
+
+@test
+fn repeats_run_in_parallel_and_come_back_in_order() {
+    let port = fakemodel.start(rules()).unwrap();
+    let text = fs.read_file("examples/demo.toml")
+        .unwrap()
+        .replace("http://127.0.0.1:47811/v1", "http://127.0.0.1:${port}/v1");
+    var s = suite.parse(text.replace("[cases.greeting]", "[cases.greeting]\nrepeat = 5")).unwrap();
+    s.jobs = 8;
+    let ends = targets.prepare(s, "", "").unwrap();
+    let attempts = runner.run(s, ends.models, ends.judge, quiet);
+    assert_eq(attempts.len(), 8);
+    for n in 0..5 {
+        assert_eq(attempts[n].case_id, "greeting");
+        assert_eq(attempts[n].attempt, n + 1);
+    }
+    assert_eq(report.rows(s, attempts)[0].passed, 5);
+}

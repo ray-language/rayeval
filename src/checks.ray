@@ -1,0 +1,91 @@
+//! The hard assertions of a case over one answer. Pure: the same answer always gives the same
+//! failures, so a recorded run can be re-checked after the suite changes.
+import std/json;
+import std/regex;
+import suite;
+from suite import Case;
+
+/// What one attempt produced.
+pub struct Answer {
+    text: string,
+    /// The tools called, in order.
+    calls: [string],
+    output_tokens: int,
+}
+
+fn lower(s: string) -> string {
+    s.to_lower()
+}
+
+// Whether `expected` appears in `got` in that order (other calls may sit in between).
+fn in_order(expected: [string], got: [string]) -> bool {
+    var i = 0;
+    for name in got {
+        if (i < expected.len() && expected[i] == name) {
+            i = i + 1;
+        }
+    }
+    i == expected.len()
+}
+
+fn first_json(text: string) -> string {
+    // A model often wraps JSON in a fenced block; take what is between the first { or [ and the
+    // matching last } or ].
+    let t = text.trim();
+    let open_obj = t.index_of("{");
+    let open_arr = t.index_of("[");
+    let start = match ((open_obj, open_arr)) {
+        (Option.Some(a), Option.Some(b)) => if (a < b) { a } else { b },
+        (Option.Some(a), Option.None) => a,
+        (Option.None, Option.Some(b)) => b,
+        (Option.None, Option.None) => return "",
+    };
+    let close = if (t[start] == '{') { "}" } else { "]" };
+    match (t.last_index_of(close)) {
+        Option.Some(end) if end > start => t.substring(start, end + 1),
+        _ => "",
+    }
+}
+
+/// The JSON value an answer carries, if any (also inside a fenced block).
+pub fn json_in(text: string) -> Option<json.Json> {
+    let candidate = first_json(text);
+    if (candidate == "") {
+        return Option.None;
+    }
+    json.parse(candidate).ok()
+}
+
+/// Every assertion of `c` that `a` breaks, in words; empty = it passes.
+pub fn failures(c: Case, a: Answer) -> [string] {
+    var out: [string] = [];
+    let text = lower(a.text);
+    for want in c.contains {
+        if (!text.contains(lower(want))) {
+            out.push("does not contain \"${want}\"");
+        }
+    }
+    for avoid in c.not_contains {
+        if (text.contains(lower(avoid))) {
+            out.push("contains \"${avoid}\"");
+        }
+    }
+    for pattern in c.matches {
+        match (regex.compile(pattern)) {
+            Result.Ok(re) => if (!re.search(a.text)) {
+                out.push("does not match /${pattern}/");
+            },
+            Result.Err(e) => out.push("bad pattern /${pattern}/: ${e}"),
+        }
+    }
+    if (c.json && json_in(a.text).is_none()) {
+        out.push("is not JSON");
+    }
+    if (c.calls.len() > 0 && !in_order(c.calls, a.calls)) {
+        out.push("called [${a.calls.join(", ")}], expected [${c.calls.join(", ")}] in that order");
+    }
+    if (c.max_output_tokens > 0 && a.output_tokens > c.max_output_tokens) {
+        out.push("${a.output_tokens} output tokens, more than ${c.max_output_tokens}");
+    }
+    out
+}

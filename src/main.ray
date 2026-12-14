@@ -1,0 +1,254 @@
+//! rayeval — tests for prompts and agents.
+//!
+//!   rayeval run <suite.toml> [--models a,b] [--jobs N] [--record DIR | --replay DIR]
+//!                            [--json FILE] [--md FILE] [--baseline FILE]
+//!   rayeval check <suite.toml>          read the suite and say what is wrong with it
+//!   rayeval fake <rules.json> [port]    a rule-based model (OpenAI dialect) to dry-run a suite
+//!
+//! Exit: 0 all passed (or, with --baseline, nothing regressed), 1 failures, 2 bad usage or suite.
+import std/fs;
+import std/net;
+import suite;
+import runner;
+import report;
+import targets;
+import cassette;
+import fakemodel;
+from runner import Attempt;
+
+const USAGE: string = `usage:
+  rayeval run <suite.toml> [--models a,b] [--jobs N] [--record DIR | --replay DIR]
+                           [--json FILE] [--md FILE] [--baseline FILE]
+  rayeval check <suite.toml>
+  rayeval fake <rules.json> [port]`;
+
+struct Options {
+    suite_path: string,
+    models: [string],
+    jobs: int,
+    mode: string,
+    dir: string,
+    json_out: string,
+    md_out: string,
+    baseline: string,
+}
+
+fn options(a: [string]) -> Result<Options, string> {
+    var o = Options {
+        suite_path: "",
+        models: [],
+        jobs: 0,
+        mode: "",
+        dir: "",
+        json_out: "",
+        md_out: "",
+        baseline: ""
+    };
+    var i = 1;
+    while (i < a.len()) {
+        let flag = a[i];
+        let value = if (i + 1 < a.len()) { a[i + 1] } else { "" };
+        match (flag) {
+            "--models" => o.models = value.split(","),
+            "--jobs" => o.jobs = parse_int(value).unwrap_or(0),
+            "--record" => {
+                o.mode = cassette.RECORD;
+                o.dir = value;
+            },
+            "--replay" => {
+                o.mode = cassette.REPLAY;
+                o.dir = value;
+            },
+            "--json" => o.json_out = value,
+            "--md" => o.md_out = value,
+            "--baseline" => o.baseline = value,
+            _ => {
+                if (flag.starts_with("--") || o.suite_path != "") {
+                    return Result.Err("unexpected '${flag}'");
+                }
+                o.suite_path = flag;
+                i = i + 1;
+                continue;
+            },
+        }
+        if (value == "") {
+            return Result.Err("${flag} needs a value");
+        }
+        i = i + 2;
+    }
+    if (o.suite_path == "") {
+        return Result.Err("which suite?");
+    }
+    Result.Ok(o)
+}
+
+fn load(path: string) -> Result<suite.Suite, string> {
+    let text = fs.read_file(path).map_err(fn(e: string) -> string { "${path}: ${e}" })?;
+    suite.parse(text).map_err(fn(e: string) -> string { "${path}: ${e}" })
+}
+
+// Not `write`: a root function with that name clashes with libc's in a native build (finding #596).
+fn save(path: string, text: string) -> bool {
+    if (path == "") {
+        return true;
+    }
+    match (fs.write_file(path, text)) {
+        Result.Ok(_) => true,
+        Result.Err(e) => {
+            eprint("rayeval: ${path}: ${e}");
+            false
+        },
+    }
+}
+
+fn run(a: [string]) -> int {
+    let o = match (options(a)) {
+        Result.Ok(o) => o,
+        Result.Err(e) => {
+            eprint("rayeval: ${e}\n${USAGE}");
+            return 2;
+        },
+    };
+    var s = match (load(o.suite_path)) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            eprint(e);
+            return 2;
+        },
+    };
+    if (o.models.len() > 0) {
+        for m in o.models {
+            if (!s.targets.contains_key(m)) {
+                eprint("rayeval: unknown model '${m}'");
+                return 2;
+            }
+        }
+        s.models = o.models;
+    }
+    if (o.jobs > 0) {
+        s.jobs = o.jobs;
+    }
+    let ends = match (targets.prepare(s, o.mode, o.dir)) {
+        Result.Ok(e) => e,
+        Result.Err(e) => {
+            eprint("rayeval: ${e}");
+            return 2;
+        },
+    };
+    let attempts = runner.run(s, ends.models, ends.judge, fn(at: Attempt) {
+        eprint(
+            "  ${if (at.passed) { "✓" } else { "✗" }} ${at.case_id} on ${at.model} #${at.attempt} (${at.latency_ms} ms)"
+        );
+    });
+    let rows = report.rows(s, attempts);
+    print(report.text(s, rows));
+    let written = save(o.json_out, report.results_json(s, attempts))
+        && save(o.md_out, report.markdown(s, rows));
+    if (!written) {
+        return 2;
+    }
+    if (o.baseline != "") {
+        let before = match (fs.read_file(o.baseline)) {
+            Result.Ok(t) => t,
+            Result.Err(e) => {
+                eprint("rayeval: ${o.baseline}: ${e}");
+                return 2;
+            },
+        };
+        let outcomes = match (report.outcomes(before)) {
+            Result.Ok(x) => x,
+            Result.Err(e) => {
+                eprint("rayeval: ${o.baseline}: ${e}");
+                return 2;
+            },
+        };
+        let d = report.compare(outcomes, rows);
+        print("");
+        print(
+            "against ${o.baseline}: ${d.regressions.len()} regressed, ${d.fixed.len()} fixed, ${d.new.len()} new"
+        );
+        for r in d.regressions {
+            print("  regressed: ${r}");
+        }
+        for f in d.fixed {
+            print("  fixed: ${f}");
+        }
+        return if (d.regressions.len() > 0) { 1 } else { 0 };
+    }
+    for r in rows {
+        if (!report.ok(r)) {
+            return 1;
+        }
+    }
+    0
+}
+
+fn fake(a: [string]) -> int {
+    if (a.len() < 2) {
+        eprint(USAGE);
+        return 2;
+    }
+    let rules = match (fs.read_file(a[1])) {
+        Result.Ok(t) => match (fakemodel.parse_rules(t)) {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                eprint("rayeval: ${a[1]}: ${e}");
+                return 2;
+            },
+        },
+        Result.Err(e) => {
+            eprint("rayeval: ${a[1]}: ${e}");
+            return 2;
+        },
+    };
+    let port = if (a.len() > 2) { parse_int(a[2]).unwrap_or(0) } else { 0 };
+    let listener = match (net.tcp_listen("127.0.0.1", port)) {
+        Result.Ok(l) => l,
+        Result.Err(e) => {
+            eprint("rayeval: cannot listen: ${e}");
+            return 1;
+        },
+    };
+    eprint("fake model on http://127.0.0.1:${net.local_port(listener)}/v1 (${rules.len()} rules)");
+    match (fakemodel.serve(listener, rules)) {
+        Result.Ok(_) => 0,
+        Result.Err(e) => {
+            eprint(e);
+            1
+        },
+    }
+}
+
+fn main() -> int {
+    let a = args();
+    if (a.len() == 0) {
+        eprint(USAGE);
+        return 2;
+    }
+    match (a[0]) {
+        "run" => run(a),
+        "check" => {
+            if (a.len() < 2) {
+                eprint(USAGE);
+                return 2;
+            }
+            match (load(a[1])) {
+                Result.Ok(s) => {
+                    print(
+                        "${s.name}: ${s.cases.len()} cases × ${s.models.len()} models, judge: ${if (s.judge == "") { "none" } else { s.judge }}"
+                    );
+                    0
+                },
+                Result.Err(e) => {
+                    eprint(e);
+                    2
+                },
+            }
+        },
+        "fake" => fake(a),
+        _ => {
+            eprint(USAGE);
+            2
+        },
+    }
+}

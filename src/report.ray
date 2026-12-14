@@ -1,0 +1,201 @@
+//! What a run says: one row per case and model in the terminal and in Markdown, every attempt
+//! in JSON (the baseline of the next run), and the comparison with a baseline.
+import std/json;
+import std/time;
+import runner;
+import suite;
+from runner import Attempt;
+from std/json import Json;
+from suite import Suite;
+
+/// A case on a model: how many attempts passed and what they cost.
+pub struct Row {
+    case_id: string,
+    model: string,
+    passed: int,
+    total: int,
+    latency_ms: int,
+    output_tokens: int,
+    /// Average judge score × 10 (0 = no judge).
+    score10: int,
+    /// Why the first failed attempt failed.
+    why: string,
+}
+
+pub fn ok(r: Row) -> bool {
+    r.passed == r.total
+}
+
+/// The rows of a run, in suite order.
+pub fn rows(s: Suite, attempts: [Attempt]) -> [Row] {
+    var out: [Row] = [];
+    for c in s.cases {
+        for m in s.models {
+            var r = Row {
+                case_id: c.id,
+                model: m,
+                passed: 0,
+                total: 0,
+                latency_ms: 0,
+                output_tokens: 0,
+                score10: 0,
+                why: ""
+            };
+            var scores = 0;
+            var scored = 0;
+            for a in attempts {
+                if (a.case_id != c.id || a.model != m) {
+                    continue;
+                }
+                r.total = r.total + 1;
+                r.latency_ms = r.latency_ms + a.latency_ms;
+                r.output_tokens = r.output_tokens + a.output_tokens;
+                if (a.score > 0) {
+                    scores = scores + a.score;
+                    scored = scored + 1;
+                }
+                if (a.passed) {
+                    r.passed = r.passed + 1;
+                } else if (r.why == "") {
+                    r.why = if (a.error != "") {
+                        "error: ${a.error}"
+                    } else {
+                        a.failures.join("; ")
+                    };
+                }
+            }
+            if (r.total > 0) {
+                r.latency_ms = r.latency_ms / r.total;
+                r.output_tokens = r.output_tokens / r.total;
+            }
+            if (scored > 0) {
+                r.score10 = scores * 10 / scored;
+            }
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn score_text(score10: int) -> string {
+    if (score10 == 0) { "—" } else { "${score10 / 10}.${score10 % 10}" }
+}
+
+fn pad(s: string, n: int) -> string {
+    if (s.len() >= n) { s } else { s + " ".repeat(n - s.len()) }
+}
+
+/// The table for the terminal.
+pub fn text(s: Suite, rs: [Row]) -> string {
+    var w_case = 4;
+    var w_model = 5;
+    for r in rs {
+        if (r.case_id.len() > w_case) {
+            w_case = r.case_id.len();
+        }
+        if (r.model.len() > w_model) {
+            w_model = r.model.len();
+        }
+    }
+    var lines: [string] = ["${s.name}", ""];
+    lines.push("  ${pad("case", w_case)}  ${pad("model", w_model)}  pass   ms      out  judge");
+    var passed = 0;
+    for r in rs {
+        let mark = if (ok(r)) { "✓" } else { "✗" };
+        lines.push(
+            "${mark} ${pad(r.case_id, w_case)}  ${pad(r.model, w_model)}  ${pad("${r.passed}/${r.total}", 5)}  ${pad(to_string(r.latency_ms), 6)}  ${pad(to_string(r.output_tokens), 5)}  ${score_text(r.score10)}"
+        );
+        if (!ok(r)) {
+            lines.push("    ${r.why}");
+        } else {
+            passed = passed + 1;
+        }
+    }
+    lines.push("");
+    lines.push("${passed} of ${rs.len()} passed");
+    lines.join("\n")
+}
+
+fn cell(s: string) -> string {
+    s.replace("|", "\\|").replace("\n", " ")
+}
+
+/// The same table in Markdown, with the failures under it.
+pub fn markdown(s: Suite, rs: [Row]) -> string {
+    var lines: [string] = [
+        "# ${s.name}",
+        "",
+        time.to_iso8601_millis(time.now()),
+        "",
+        "| | case | model | pass | ms | out | judge |",
+        "|---|---|---|---:|---:|---:|---:|"
+    ];
+    for r in rs {
+        lines.push(
+            "| ${if (ok(r)) { "✅" } else { "❌" }} | ${cell(r.case_id)} | ${cell(r.model)} | ${r.passed}/${r.total} | ${r.latency_ms} | ${r.output_tokens} | ${score_text(r.score10)} |"
+        );
+    }
+    var failed: [string] = [];
+    for r in rs {
+        if (!ok(r)) {
+            failed.push("- **${r.case_id}** on **${r.model}**: ${cell(r.why)}");
+        }
+    }
+    if (failed.len() > 0) {
+        lines.push("");
+        lines.push("## Failures");
+        lines.push("");
+        lines = lines + failed;
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Every attempt, as JSON: what `--baseline` reads back.
+pub fn results_json(s: Suite, attempts: [Attempt]) -> string {
+    var items: [string] = [];
+    for a in attempts {
+        items.push(a.to_json());
+    }
+    json.reindent(
+        "{\"suite\":${json.stringify(Json.JStr(s.name))},\"attempts\":[${items.join(",")}]}",
+        2
+    )
+}
+
+/// How a run moved against a baseline (a `--json` file of an earlier run).
+pub struct Delta {
+    /// Passed in the baseline, fails now: what makes the run fail.
+    regressions: [string],
+    fixed: [string],
+    /// Cases and models the baseline did not have.
+    new: [string],
+}
+
+/// (case, model) → whether every attempt passed, from the results JSON of a run.
+pub fn outcomes(results: string) -> Result<Map<string, bool>, string> {
+    let j = json.parse(results)?;
+    let out: Map<string, bool> = Map.new();
+    for a in json.get_array(j, "attempts").unwrap_or([]) {
+        let key = "${json.get_string(a, "case_id").unwrap_or("")} on ${json.get_string(a, "model").unwrap_or("")}";
+        let passed = json.get_bool(a, "passed").unwrap_or(false);
+        out.insert(key, out.get_or(key, true) && passed);
+    }
+    Result.Ok(out)
+}
+
+pub fn compare(baseline: Map<string, bool>, rs: [Row]) -> Delta {
+    var d = Delta { regressions: [], fixed: [], new: [] };
+    for r in rs {
+        let key = "${r.case_id} on ${r.model}";
+        match (baseline.get(key)) {
+            Option.None => d.new.push(key),
+            Option.Some(true) => if (!ok(r)) {
+                d.regressions.push(key);
+            },
+            Option.Some(false) => if (ok(r)) {
+                d.fixed.push(key);
+            },
+        }
+    }
+    d
+}

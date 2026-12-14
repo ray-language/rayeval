@@ -1,0 +1,292 @@
+//! A suite of evaluation cases, read from TOML:
+//!
+//!   [suite]          name, system (default prompt), judge (a target id), models (target ids to
+//!                    evaluate; default: every target but the judge), jobs, max_tokens
+//!   [targets.<id>]   preset (an `llm` preset) or dialect + base_url; model; key_env
+//!   [tools.<name>]   description, schema (JSON text), returns (what the mock answers), risk
+//!   [cases.<id>]     prompt, system, contains, not_contains, matches (regexes), json (bool),
+//!                    tools (offered → the case runs as an agent turn), calls (expected, in order),
+//!                    rubric + min_score (1–5, the judge), max_output_tokens, repeat
+//!
+//! Names may contain dots (`[targets."gpt-5.1"]`): the field is always the last segment.
+import std/toml;
+import llm/config;
+from std/toml import TomlEntry, TomlValue;
+
+pub struct Target {
+    id: string,
+    dialect: string,
+    base_url: string,
+    model: string,
+    key_env: string,
+}
+
+pub struct ToolMock {
+    name: string,
+    description: string,
+    schema: string,
+    returns: string,
+    risk: string,
+}
+
+pub struct Case {
+    id: string,
+    prompt: string,
+    system: string,
+    contains: [string],
+    not_contains: [string],
+    matches: [string],
+    json: bool,
+    tools: [string],
+    calls: [string],
+    rubric: string,
+    min_score: int,
+    max_output_tokens: int,
+    repeat: int,
+}
+
+pub struct Suite {
+    name: string,
+    system: string,
+    judge: string,
+    models: [string],
+    jobs: int,
+    max_tokens: int,
+    targets: Map<string, Target>,
+    tools: Map<string, ToolMock>,
+    cases: [Case],
+}
+
+struct Section {
+    ids: [string],
+    fields: Map<string, Map<string, TomlValue>>,
+}
+
+// The `[<prefix>.<id>]` tables: id → (field → value), ids in the order they appear. A quoted id
+// that could not be bare keeps its quotes in the flattened key (`targets."gpt-5.1".model`).
+fn section(entries: [TomlEntry], prefix: string) -> Section {
+    var ids: [string] = [];
+    let fields: Map<string, Map<string, TomlValue>> = Map.new();
+    for e in entries {
+        let rest = match (e.key.strip_prefix(prefix + ".")) {
+            Option.Some(r) => r,
+            Option.None => continue,
+        };
+        let dot = match (rest.last_index_of(".")) {
+            Option.Some(i) => i,
+            Option.None => continue,
+        };
+        var id = rest.substring(0, dot);
+        if (id.len() >= 2 && id.starts_with("\"") && id.ends_with("\"")) {
+            id = id.substring(1, id.len() - 1);
+        }
+        if (!fields.contains_key(id)) {
+            ids.push(id);
+            let empty: Map<string, TomlValue> = Map.new();
+            fields.insert(id, empty);
+        }
+        fields.get(id).unwrap().insert(rest.substring(dot + 1, rest.len()), e.value);
+    }
+    Section { ids: ids, fields: fields }
+}
+
+fn text(f: Map<string, TomlValue>, key: string, fallback: string) -> string {
+    match (f.get(key)) {
+        Option.Some(TomlValue.TStr(s)) => s,
+        _ => fallback,
+    }
+}
+
+fn number(f: Map<string, TomlValue>, key: string, fallback: int) -> int {
+    match (f.get(key)) {
+        Option.Some(TomlValue.TInt(n)) => n,
+        _ => fallback,
+    }
+}
+
+fn flag(f: Map<string, TomlValue>, key: string) -> bool {
+    match (f.get(key)) {
+        Option.Some(TomlValue.TBool(b)) => b,
+        _ => false,
+    }
+}
+
+fn texts(f: Map<string, TomlValue>, key: string, owner: string) -> Result<[string], string> {
+    match (f.get(key)) {
+        Option.None => Result.Ok([]),
+        Option.Some(TomlValue.TStr(s)) => Result.Ok([s]),
+        Option.Some(TomlValue.TArray(items)) => {
+            var out: [string] = [];
+            for it in items {
+                match (it) {
+                    TomlValue.TStr(s) => out.push(s),
+                    _ => return Result.Err("${owner}: ${key} must be a list of strings"),
+                }
+            }
+            Result.Ok(out)
+        },
+        Option.Some(_) => Result.Err("${owner}: ${key} must be a list of strings"),
+    }
+}
+
+fn parse_target(id: string, f: Map<string, TomlValue>) -> Result<Target, string> {
+    var dialect = text(f, "dialect", "");
+    var base_url = text(f, "base_url", "");
+    var key_env = text(f, "key_env", "");
+    let preset = text(f, "preset", "");
+    if (preset != "") {
+        let p = match (config.find_preset(preset)) {
+            Option.Some(p) => p,
+            Option.None => return Result.Err("target '${id}': unknown preset '${preset}'"),
+        };
+        dialect = if (dialect == "") { p.dialect } else { dialect };
+        base_url = if (base_url == "") { p.base_url } else { base_url };
+        key_env = if (!f.contains_key("key_env")) { p.key_env } else { key_env };
+    }
+    if (dialect != config.ANTHROPIC && dialect != config.OPENAI) {
+        return Result.Err("target '${id}': dialect must be 'anthropic' or 'openai'");
+    }
+    if (base_url == "") {
+        return Result.Err("target '${id}': needs base_url or preset");
+    }
+    let model = text(f, "model", id);
+    Result.Ok(
+        Target { id: id, dialect: dialect, base_url: base_url, model: model, key_env: key_env }
+    )
+}
+
+fn parse_tool(name: string, f: Map<string, TomlValue>) -> Result<ToolMock, string> {
+    let risk = text(f, "risk", "read");
+    if (!["read", "write", "exec"].contains(risk)) {
+        return Result.Err("tool '${name}': risk must be read, write or exec");
+    }
+    Result.Ok(
+        ToolMock {
+            name: name,
+            description: text(f, "description", name),
+            schema: text(f, "schema", `{"type":"object","properties":{}}`),
+            returns: text(f, "returns", ""),
+            risk: risk
+        }
+    )
+}
+
+fn parse_case(
+    id: string,
+    f: Map<string, TomlValue>,
+    tools: Map<string, ToolMock>
+) -> Result<Case, string> {
+    let owner = "case '${id}'";
+    let prompt = text(f, "prompt", "");
+    if (prompt.trim() == "") {
+        return Result.Err("${owner}: needs a prompt");
+    }
+    let offered = texts(f, "tools", owner)?;
+    for t in offered {
+        if (!tools.contains_key(t)) {
+            return Result.Err("${owner}: unknown tool '${t}'");
+        }
+    }
+    let calls = texts(f, "calls", owner)?;
+    if (calls.len() > 0 && offered.len() == 0) {
+        return Result.Err("${owner}: expects calls but offers no tools");
+    }
+    let rubric = text(f, "rubric", "");
+    let min_score = number(f, "min_score", if (rubric == "") { 0 } else { 4 });
+    if (rubric != "" && (min_score < 1 || min_score > 5)) {
+        return Result.Err("${owner}: min_score goes from 1 to 5");
+    }
+    let repeat = number(f, "repeat", 1);
+    if (repeat < 1 || repeat > 100) {
+        return Result.Err("${owner}: repeat goes from 1 to 100");
+    }
+    Result.Ok(
+        Case {
+            id: id,
+            prompt: prompt,
+            system: text(f, "system", ""),
+            contains: texts(f, "contains", owner)?,
+            not_contains: texts(f, "not_contains", owner)?,
+            matches: texts(f, "matches", owner)?,
+            json: flag(f, "json"),
+            tools: offered,
+            calls: calls,
+            rubric: rubric,
+            min_score: min_score,
+            max_output_tokens: number(f, "max_output_tokens", 0),
+            repeat: repeat
+        }
+    )
+}
+
+/// Reads and checks a suite: every reference (a judge, a model, a tool) must exist.
+pub fn parse(source: string) -> Result<Suite, string> {
+    let entries = toml.parse_toml(source)?;
+    let targets: Map<string, Target> = Map.new();
+    let ts = section(entries, "targets");
+    for id in ts.ids {
+        targets.insert(id, parse_target(id, ts.fields.get(id).unwrap())?);
+    }
+    if (targets.len() == 0) {
+        return Result.Err("the suite has no [targets.<id>]");
+    }
+    let tools: Map<string, ToolMock> = Map.new();
+    let tl = section(entries, "tools");
+    for name in tl.ids {
+        tools.insert(name, parse_tool(name, tl.fields.get(name).unwrap())?);
+    }
+    var cases: [Case] = [];
+    let cs = section(entries, "cases");
+    for id in cs.ids {
+        cases.push(parse_case(id, cs.fields.get(id).unwrap(), tools)?);
+    }
+    if (cases.len() == 0) {
+        return Result.Err("the suite has no [cases.<id>]");
+    }
+    let s: Map<string, TomlValue> = Map.new();
+    for e in entries {
+        match (e.key.strip_prefix("suite.")) {
+            Option.Some(k) => s.insert(k, e.value),
+            Option.None => { },
+        }
+    }
+    let judge = text(s, "judge", "");
+    if (judge != "" && !targets.contains_key(judge)) {
+        return Result.Err("suite: unknown judge '${judge}'");
+    }
+    for c in cases {
+        if (c.rubric != "" && judge == "") {
+            return Result.Err("case '${c.id}' has a rubric but the suite has no judge");
+        }
+    }
+    var models = texts(s, "models", "suite")?;
+    if (models.len() == 0) {
+        for id in ts.ids {
+            if (id != judge) {
+                models.push(id);
+            }
+        }
+    }
+    for m in models {
+        if (!targets.contains_key(m)) {
+            return Result.Err("suite: unknown model '${m}'");
+        }
+    }
+    Result.Ok(
+        Suite {
+            name: text(s, "name", "suite"),
+            system: text(s, "system", ""),
+            judge: judge,
+            models: models,
+            jobs: math_max(number(s, "jobs", 4), 1),
+            max_tokens: number(s, "max_tokens", 1024),
+            targets: targets,
+            tools: tools,
+            cases: cases
+        }
+    )
+}
+
+fn math_max(a: int, b: int) -> int {
+    if (a > b) { a } else { b }
+}
